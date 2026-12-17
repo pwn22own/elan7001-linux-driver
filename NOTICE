@@ -1,0 +1,20 @@
+ELAN7001 Linux Driver — Licensing Notice
+
+1. Original project code
+   The original SIFT implementation in src/sift/ and project-authored
+   test code in tests/ are licensed under the MIT License.
+   See LICENSE.
+
+2. libfprint integration patch
+   patches/libfprint-elan7001.patch modifies upstream libfprint files.
+   The patch and derivative portions remain subject to the applicable
+   upstream libfprint license terms. See docs/libfprint-COPYING and
+   the upstream project for complete licensing information.
+
+3. Third-party dependencies
+   OpenCV, GLib, libfprint and other dependencies retain their own
+   licenses. Nothing in this repository relicenses those dependencies.
+
+4. Hardware and trademarks
+   ELAN and ASUS names are used only to identify compatible hardware.
+   This project is independent and is not endorsed by those companies.

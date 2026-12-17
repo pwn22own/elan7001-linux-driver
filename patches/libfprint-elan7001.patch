@@ -1,0 +1,1732 @@
+diff --git a/libfprint/drivers/elanspi.c b/libfprint/drivers/elanspi.c
+index c2e3cbc2..8001b271 100644
+--- a/libfprint/drivers/elanspi.c
++++ b/libfprint/drivers/elanspi.c
+@@ -25,6 +25,8 @@
+ 
+ #include <fcntl.h>
+ #include <linux/hidraw.h>
++#include <linux/gpio.h>
++#include <unistd.h>
+ #include <sys/ioctl.h>
+ #include <sys/types.h>
+ #include <sys/stat.h>
+@@ -46,6 +48,8 @@ struct _FpiDeviceElanSpi
+   /* init info */
+   guint8 sensor_raw_version, sensor_reg_17;
+   guint8 sensor_reg_vref1, sensor_reg_28, sensor_reg_27, sensor_reg_dac2;
++  guint otp_poll_count;
++  gint64 otp_started;
+ 
+   /* calibration info */
+   union
+@@ -69,12 +73,20 @@ struct _FpiDeviceElanSpi
+   /* generic temp info for async reading */
+   guint8 sensor_status;
+   gint64 capture_timeout;
++  gint64 capture_started;
++  gint64 capture_deadline;
+ 
+   /* background / calibration parameters */
+   guint16 *bg_image;
+   guint16 *last_image;
+   guint16 *prev_frame_image;
+ 
++  guint press_count;
++  guint press_attempts;
++  guint64 press_best_quality;
++  guint8 press_best[96 * 96];
++  guint16 *sift_raw;
++
+   gint     fp_empty_counter;
+   GSList  *fp_frame_list;
+ 
+@@ -90,6 +102,92 @@ struct _FpiDeviceElanSpi
+ G_DECLARE_FINAL_TYPE (FpiDeviceElanSpi, fpi_device_elanspi, FPI, DEVICE_ELANSPI, FpImageDevice);
+ G_DEFINE_TYPE (FpiDeviceElanSpi, fpi_device_elanspi, FP_TYPE_IMAGE_DEVICE);
+ 
++
++static void
++elanspi_gpio_hwreset (GError **err)
++{
++  struct gpiochip_info chip = {0};
++  struct gpio_v2_line_info info = {0};
++  struct gpio_v2_line_request req = {0};
++  struct gpio_v2_line_values values = {0};
++  int fd = -1;
++  int saved_errno;
++
++  fd = open ("/dev/gpiochip0", O_RDONLY | O_CLOEXEC);
++  if (fd < 0)
++    goto fail;
++
++  if (ioctl (fd, GPIO_GET_CHIPINFO_IOCTL, &chip) < 0)
++    goto fail;
++
++  if (g_strcmp0 (chip.label, "INT3455:00") != 0)
++    {
++      errno = ENODEV;
++      goto fail;
++    }
++
++  info.offset = 239;
++
++  if (ioctl (fd, GPIO_V2_GET_LINEINFO_IOCTL, &info) < 0)
++    goto fail;
++
++  if ((info.flags & GPIO_V2_LINE_FLAG_USED) ||
++      !(info.flags & GPIO_V2_LINE_FLAG_OUTPUT))
++    {
++      errno = EBUSY;
++      goto fail;
++    }
++
++  req.offsets[0] = 239;
++  req.num_lines = 1;
++  req.config.flags = GPIO_V2_LINE_FLAG_OUTPUT;
++  req.config.num_attrs = 1;
++  req.config.attrs[0].attr.id =
++    GPIO_V2_LINE_ATTR_ID_OUTPUT_VALUES;
++  req.config.attrs[0].attr.values = 0;
++  req.config.attrs[0].mask = 1;
++
++  g_strlcpy (req.consumer, "elanspi-reset",
++             sizeof (req.consumer));
++
++  if (ioctl (fd, GPIO_V2_GET_LINE_IOCTL, &req) < 0)
++    goto fail;
++
++  fp_dbg ("GPIO hardware reset: LOW");
++  g_usleep (10000);
++
++  values.mask = 1;
++  values.bits = 1;
++
++  if (ioctl (req.fd, GPIO_V2_LINE_SET_VALUES_IOCTL,
++             &values) < 0)
++    {
++      saved_errno = errno;
++      close (req.fd);
++      errno = saved_errno;
++      goto fail;
++    }
++
++  fp_dbg ("GPIO hardware reset: HIGH");
++  g_usleep (20000);
++
++  close (req.fd);
++  close (fd);
++
++  fp_dbg ("GPIO hardware reset completed");
++  return;
++
++fail:
++  saved_errno = errno;
++  if (fd >= 0)
++    close (fd);
++
++  g_set_error (err, G_IO_ERROR,
++               g_io_error_from_errno (saved_errno),
++               "GPIO reset failed: %s",
++               g_strerror (saved_errno));
++}
++
+ static void
+ elanspi_do_hwreset (FpiDeviceElanSpi *self, GError **err)
+ {
+@@ -97,6 +195,13 @@ elanspi_do_hwreset (FpiDeviceElanSpi *self, GError **err)
+   if (fpi_device_emulation_mode_enabled (FP_DEVICE (self)))
+     return;
+ 
++  if (g_strcmp0 (g_getenv ("ELANSPI_GPIO_RESET"), "1") == 0)
++    {
++      elanspi_gpio_hwreset (err);
++      return;
++    }
++
++
+   /*
+    * TODO: Make this also work with the non-HID cases
+    */
+@@ -329,6 +434,15 @@ elanspi_write_register (FpiDeviceElanSpi *self, guint8 reg_id, guint8 data_in)
+   return xfer;
+ }
+ 
++static gboolean
++elanspi_press_enabled (FpiDeviceElanSpi *self)
++{
++  return self->sensor_id == 6 &&
++         self->sensor_width == 96 &&
++         self->sensor_height == 96 &&
++         g_strcmp0 (g_getenv ("ELANSPI_PRESS_MODE"), "1") == 0;
++}
++
+ static void
+ elanspi_determine_sensor (FpiDeviceElanSpi *self, GError **err)
+ {
+@@ -407,6 +521,17 @@ elanspi_determine_sensor (FpiDeviceElanSpi *self, GError **err)
+     {
+       self->frame_width = self->sensor_width;
+       self->frame_height = self->sensor_height > ELANSPI_MAX_FRAME_HEIGHT ? ELANSPI_MAX_FRAME_HEIGHT : self->sensor_height;
++
++      /* Experimental full-frame mode for eFSA96SA */
++      if (self->sensor_id == 6 &&
++          (g_strcmp0 (g_getenv ("ELANSPI_FULL_FRAME"), "1") == 0 ||
++            elanspi_press_enabled (self)))
++        {
++          self->frame_height = self->sensor_height;
++        }
++
++      fp_dbg ("ELAN frame geometry: %dx%d",
++              self->frame_width, self->frame_height);
+     }
+ }
+ 
+@@ -435,6 +560,9 @@ elanspi_capture_old_line_handler (FpiSpiTransfer *transfer, FpDevice *dev, gpoin
+   /* if there is still data, continue from check lineready */
+   if (self->old_data.line_ptr < self->sensor_height)
+     {
++      if (self->sensor_id == 6)
++        self->capture_timeout = g_get_monotonic_time () + 500000;
++
+       fpi_ssm_jump_to_state (transfer->ssm, ELANSPI_CAPTOLD_CHECK_LINEREADY);
+     }
+   else
+@@ -453,6 +581,11 @@ elanspi_capture_old_line_handler (FpiSpiTransfer *transfer, FpDevice *dev, gpoin
+           return;
+         }
+       /* otherwise finish succesfully */
++      if (self->sensor_id == 6)
++        fp_dbg ("ELAN timing: frame %u lines in %.2f ms",
++                (unsigned int) self->old_data.line_ptr,
++                (g_get_monotonic_time () - self->capture_started) / 1000.0);
++
+       fpi_ssm_mark_completed (transfer->ssm);
+     }
+ }
+@@ -468,13 +601,41 @@ elanspi_capture_old_handler (FpiSsm *ssm, FpDevice *dev)
+     case ELANSPI_CAPTOLD_WRITE_CAPTURE:
+       /* reset capture state */
+       self->old_data.line_ptr = 0;
+-      self->capture_timeout = g_get_monotonic_time () + ELANSPI_OLD_CAPTURE_TIMEOUT_USEC;
++      self->capture_started = g_get_monotonic_time ();
++      self->capture_deadline = self->capture_started + 2000000;
++      self->capture_timeout = self->capture_started +
++        (self->sensor_id == 6 ? 500000 : ELANSPI_OLD_CAPTURE_TIMEOUT_USEC);
+       xfer = elanspi_do_capture (self);
+       xfer->ssm = ssm;
+       fpi_spi_transfer_submit (xfer, NULL, fpi_ssm_spi_transfer_cb, NULL);
+       return;
+ 
+     case ELANSPI_CAPTOLD_CHECK_LINEREADY:
++      if (self->sensor_id == 6)
++        {
++          GError *cancel_error = NULL;
++
++          if (fpi_device_get_current_action (dev) != FPI_DEVICE_ACTION_NONE &&
++              fpi_device_action_is_cancelled (dev) &&
++              g_cancellable_set_error_if_cancelled (
++                fpi_device_get_cancellable (dev), &cancel_error))
++            {
++              fpi_ssm_mark_failed (ssm, cancel_error);
++              return;
++            }
++
++          if (g_get_monotonic_time () > self->capture_deadline &&
++              !fpi_device_emulation_mode_enabled (dev))
++            {
++              fp_warn ("ELAN timing: frame deadline at line %u",
++                       (unsigned int) self->old_data.line_ptr);
++              fpi_ssm_mark_failed (ssm,
++                g_error_new_literal (G_IO_ERROR, G_IO_ERROR_TIMED_OUT,
++                                     "ELAN frame deadline exceeded"));
++              return;
++            }
++        }
++
+       xfer = elanspi_read_status (self, &self->sensor_status);
+       xfer->ssm = ssm;
+       fpi_spi_transfer_submit (xfer, NULL, fpi_ssm_spi_transfer_cb, NULL);
+@@ -915,6 +1076,14 @@ elanspi_calibrate_hv_handler (FpiSsm *ssm, FpDevice *dev)
+     }
+ }
+ 
++
++static void elanspi_debug_dump (const gchar *stage,
++                                const void *pixels,
++                                guint width,
++                                guint height,
++                                gboolean raw16);
++
++
+ static void
+ elanspi_init_ssm_handler (FpiSsm *ssm, FpDevice *dev)
+ {
+@@ -1010,7 +1179,7 @@ do_sw_reset:
+           return;
+         }
+       /* otherwise, begin otp */
+-      self->old_data.otp_timeout = g_get_monotonic_time () + ELANSPI_OTP_TIMEOUT_USEC;
++      self->otp_poll_count = 0;
+       xfer = elanspi_read_register (self, 0x3d, &self->sensor_reg_vref1);
+       xfer->ssm = ssm;
+       fpi_spi_transfer_submit (xfer, fpi_device_get_cancellable (dev), fpi_ssm_spi_transfer_cb, NULL);
+@@ -1032,6 +1201,13 @@ do_sw_reset:
+ 
+     /* begin loop */
+     case ELANSPI_INIT_OTP_LOOP_READ_0x28:
++      if (self->otp_poll_count == 0)
++        {
++          self->otp_started = g_get_monotonic_time ();
++          self->old_data.otp_timeout =
++            self->otp_started + ELANSPI_OTP_TIMEOUT_USEC;
++        }
++
+       /* begin read of 0x28 */
+       xfer = elanspi_read_register (self, 0x28, &self->sensor_reg_28);
+       xfer->ssm = ssm;
+@@ -1039,8 +1215,22 @@ do_sw_reset:
+       return;
+ 
+     case ELANSPI_INIT_OTP_LOOP_READ_0x27:
++      self->otp_poll_count++;
++      if (self->otp_poll_count <= 8 || self->otp_poll_count % 64 == 0)
++        fp_dbg ("ELAN VCOM: poll=%u reg28=0x%02x bit40=%u elapsed_ms=%" G_GINT64_FORMAT,
++                self->otp_poll_count, self->sensor_reg_28,
++                !!(self->sensor_reg_28 & 0x40),
++                (g_get_monotonic_time () - self->otp_started) / 1000);
+       if (self->sensor_reg_28 & 0x40)
+         {
++          if (g_get_monotonic_time () >= self->old_data.otp_timeout)
++            {
++              fp_warn ("ELAN VCOM: OTP busy timeout, using mode 2");
++              self->sensor_vcm_mode = 2;
++              fpi_ssm_jump_to_state (ssm, ELANSPI_INIT_OTP_WRITE_0xb);
++              return;
++            }
++
+           /* try again */
+           fp_dbg ("<init/otp> looping");
+           fpi_ssm_jump_to_state (ssm, ELANSPI_INIT_OTP_LOOP_READ_0x28);
+@@ -1053,6 +1243,12 @@ do_sw_reset:
+       return;
+ 
+     case ELANSPI_INIT_OTP_LOOP_UPDATEDAC_READ_DAC2:
++      if (self->otp_poll_count <= 8 || self->otp_poll_count % 64 == 0)
++        fp_dbg ("ELAN VCOM: reg27=0x%02x bit80=%u bits02=%u bits04=%u",
++                self->sensor_reg_27,
++                !!(self->sensor_reg_27 & 0x80),
++                !!(self->sensor_reg_27 & 0x02),
++                !!(self->sensor_reg_27 & 0x04));
+       /* if high bit set, exit with mode 2 */
+       if (self->sensor_reg_27 & 0x80)
+         {
+@@ -1066,7 +1262,11 @@ do_sw_reset:
+           /* have we hit the timeout */
+           if (g_get_monotonic_time () > self->old_data.otp_timeout)
+             {
+-              fp_warn ("<init/otp> timed out waiting for vcom detection");
++              fp_warn ("ELAN VCOM: fallback mode 2, polls=%u reg28=0x%02x reg27=0x%02x elapsed_ms=%.2f",
++                       self->otp_poll_count,
++                       self->sensor_reg_28,
++                       self->sensor_reg_27,
++                       (g_get_monotonic_time () - self->otp_started) / 1000.0);
+               self->sensor_vcm_mode = 2;
+               fpi_ssm_jump_to_state (ssm, ELANSPI_INIT_OTP_WRITE_0xb);
+               return;
+@@ -1112,7 +1312,8 @@ do_sw_reset:
+       return;
+ 
+     case ELANSPI_INIT_OTP_WRITE_0xc:
+-      xfer = elanspi_write_register (self, 0xc, self->sensor_vcm_mode == 2 ? 0x62 : 0x49);
++      xfer = elanspi_write_register (self, 0xc, self->sensor_vcm_mode == 2 ?
++        (self->sensor_id == 6 ? 0x69 : 0x62) : 0x49);
+       xfer->ssm = ssm;
+       fpi_spi_transfer_submit (xfer, fpi_device_get_cancellable (dev), fpi_ssm_spi_transfer_cb, NULL);
+       return;
+@@ -1139,6 +1340,13 @@ do_sw_reset:
+ 
+     case ELANSPI_INIT_BG_SAVE:
+       memcpy (self->bg_image, self->last_image, self->sensor_height * self->sensor_width * 2);
++
++      elanspi_debug_dump ("CALIBRATION-BG",
++                          self->bg_image,
++                          self->sensor_width,
++                          self->sensor_height,
++                          TRUE);
++
+       fpi_ssm_mark_completed (ssm);
+       return;
+     }
+@@ -1324,6 +1532,62 @@ elanspi_process_frame (FpiDeviceElanSpi *self, const guint16 *data_in, guint8 *d
+     }
+ }
+ 
++
++static void
++elanspi_debug_dump (const gchar *stage,
++                    const void *pixels,
++                    guint width,
++                    guint height,
++                    gboolean raw16)
++{
++  static guint counter = 0;
++
++  if (g_strcmp0 (g_getenv ("ELANSPI_DEBUG_IMAGES"), "1") != 0)
++    return;
++
++  if (counter >= 120)
++    return;
++
++  g_autofree gchar *path = g_strdup_printf (
++    "/var/lib/fprint/elan-debug/%06u-%s.pgm",
++    counter++, stage);
++
++  g_autofree gchar *header = g_strdup_printf (
++    "P5\n%u %u\n%u\n",
++    width, height, raw16 ? 65535 : 255);
++
++  GByteArray *buf = g_byte_array_new ();
++
++  g_byte_array_append (buf, (const guint8 *) header,
++                       strlen (header));
++
++  if (raw16)
++    {
++      const guint16 *src = pixels;
++
++      for (guint i = 0; i < width * height; i++)
++        {
++          guint16 v = GUINT16_TO_BE (src[i]);
++          g_byte_array_append (buf, (guint8 *) &v, 2);
++        }
++    }
++  else
++    {
++      g_byte_array_append (buf, pixels, width * height);
++    }
++
++  g_autoptr(GError) error = NULL;
++
++  if (!g_file_set_contents_full (
++        path, (const gchar *) buf->data, buf->len,
++        G_FILE_SET_CONTENTS_NONE, 0600, &error))
++    fp_dbg ("ELAN dump failed: %s", error->message);
++  else
++    fp_dbg ("ELAN dump: %s %ux%u", stage, width, height);
++
++  g_byte_array_unref (buf);
++}
++
+ static unsigned char
+ elanspi_fp_assembling_get_pixel (struct fpi_frame_asmbl_ctx *ctx, struct fpi_frame *frame, unsigned int x, unsigned int y)
+ {
+@@ -1351,6 +1615,12 @@ elanspi_fp_frame_stitch_and_submit (FpiDeviceElanSpi *self)
+   img = fpi_assemble_frames (&assembling_ctx, frame_start);
+   scaled = fpi_image_resize (img, 2, 2);
+ 
++  elanspi_debug_dump ("STITCHED", img->data,
++                      img->width, img->height, FALSE);
++
++  elanspi_debug_dump ("SCALED", scaled->data,
++                      scaled->width, scaled->height, FALSE);
++
+   scaled->flags |= FPI_IMAGE_PARTIAL | FPI_IMAGE_COLORS_INVERTED;
+ 
+   /* submit image */
+@@ -1383,6 +1653,241 @@ elanspi_get_frame_diff_stddev_sq (FpiDeviceElanSpi *self, guint16 *frame1, guint
+   return sq_stddev;
+ }
+ 
++
++
++#include <dlfcn.h>
++
++typedef void ElanSiftTemplate;
++
++static GBytes *
++elanspi_sift_shadow (const guint16 *bg,
++                     const guint16 *frames)
++{
++  static void *handle = NULL;
++  ElanSiftTemplate *result;
++  GBytes *bytes = NULL;
++
++  ElanSiftTemplate *(*extract) (
++    const guint16 *, const guint16 *,
++    int, int, int);
++
++  int (*keypoints) (const ElanSiftTemplate *);
++  void (*release) (ElanSiftTemplate *);
++  size_t (*template_size) (const ElanSiftTemplate *);
++  int (*serialize) (const ElanSiftTemplate *,
++                    guint8 *, size_t);
++
++  if (g_strcmp0 (g_getenv ("ELANSPI_SIFT_MODE"), "1") != 0)
++    return NULL;
++
++  if (!handle)
++    handle = dlopen (
++      "/opt/elan7001-experimental/libelan-sift.so",
++      RTLD_NOW | RTLD_LOCAL);
++
++  if (!handle)
++    return NULL;
++
++  extract = dlsym (handle, "elan_sift_extract");
++  keypoints = dlsym (handle, "elan_sift_keypoints");
++  release = dlsym (handle, "elan_sift_free");
++  template_size = dlsym (handle, "elan_sift_template_size");
++  serialize = dlsym (handle, "elan_sift_serialize");
++
++  if (!extract || !keypoints || !release ||
++      !template_size || !serialize)
++    return NULL;
++
++  gint64 started = g_get_monotonic_time ();
++
++  result = extract (bg, frames, 96, 96, 5);
++
++  if (!result)
++    return NULL;
++
++  size_t size = template_size (result);
++
++  if (size > 16 && size <= 1105936)
++    {
++      guint8 *buffer = g_malloc (size);
++
++      if (serialize (result, buffer, size) == 0)
++        bytes = g_bytes_new_take (buffer, size);
++      else
++        g_free (buffer);
++    }
++
++  fp_info ("ELAN SIFT TEMPLATE: points=%d bytes=%zu time=%.2fms",
++           keypoints (result),
++           bytes ? size : 0,
++           (g_get_monotonic_time () - started) / 1000.0);
++
++  release (result);
++
++  return bytes;
++}
++
++static void
++elanspi_press_handler (FpiSsm *ssm, FpiDeviceElanSpi *self)
++{
++  enum elanspi_guess_result guess;
++  guint64 quality = 0;
++  guint64 sum = 0;
++  guint64 sum_sq = 0;
++  guint64 difference = 0;
++  guint n = 96 * 96;
++  guint8 frame[96 * 96];
++
++  self->press_attempts++;
++
++  guess = elanspi_guess_image (self, self->last_image);
++
++  if (guess == ELANSPI_GUESS_FINGERPRINT)
++    {
++      self->fp_empty_counter = 0;
++
++      elanspi_debug_dump ("PRESS-RAW", self->last_image,
++                          96, 96, TRUE);
++
++
++if (self->press_count < 5 &&
++    g_strcmp0 (g_getenv ("ELANSPI_SIFT_MODE"), "1") == 0)
++  {
++    if (!self->sift_raw)
++      self->sift_raw = g_new0 (guint16, 5 * 96 * 96);
++
++    memcpy (self->sift_raw + self->press_count * n,
++            self->last_image,
++            n * sizeof (guint16));
++  }
++
++      elanspi_correct_with_bg (self, self->last_image);
++
++      for (guint i = 0; i < n; i++)
++        {
++          guint64 v = self->last_image[i];
++          sum += v;
++          sum_sq += v * v;
++
++          if (self->press_count)
++            difference += ABS ((gint) self->last_image[i] -
++                               (gint) self->prev_frame_image[i]);
++        }
++
++      quality = sum_sq / n - (sum / n) * (sum / n);
++
++      elanspi_process_frame (self, self->last_image, frame);
++
++      if (self->press_count == 0 ||
++          quality > self->press_best_quality)
++        {
++          memcpy (self->press_best, frame, n);
++          self->press_best_quality = quality;
++        }
++
++      memcpy (self->prev_frame_image,
++              self->last_image, n * sizeof (guint16));
++
++      self->press_count++;
++
++      fp_dbg ("ELAN PRESS: frame=%u quality=%" G_GUINT64_FORMAT
++              " difference=%" G_GUINT64_FORMAT,
++              self->press_count, quality, difference / n);
++
++      if (self->press_count >= 5)
++        {
++          g_autoptr(FpImage) img = fp_image_new (96, 96);
++          g_autoptr(FpImage) scaled = NULL;
++
++
++if (self->sift_raw)
++            {
++              g_autoptr(GBytes) sift_template =
++                elanspi_sift_shadow (self->bg_image,
++                                     self->sift_raw);
++
++              if (sift_template)
++                g_object_set_data_full (
++                  G_OBJECT (img),
++                  "elan-sift-template-v1",
++                  g_bytes_ref (sift_template),
++                  (GDestroyNotify) g_bytes_unref);
++
++              memset (self->sift_raw, 0,
++                      5 * 96 * 96 * sizeof (guint16));
++
++              g_clear_pointer (&self->sift_raw, g_free);
++            }
++
++          memcpy (img->data, self->press_best, n);
++
++          scaled = fpi_image_resize (img, 2, 2);
++
++          GBytes *sift_payload = g_object_get_data (
++            G_OBJECT (img), "elan-sift-template-v1");
++
++          if (sift_payload)
++            g_object_set_data_full (
++              G_OBJECT (scaled),
++              "elan-sift-template-v1",
++              g_bytes_ref (sift_payload),
++              (GDestroyNotify) g_bytes_unref);
++
++
++          scaled->flags |= FPI_IMAGE_PARTIAL |
++                           FPI_IMAGE_COLORS_INVERTED;
++
++          elanspi_debug_dump ("PRESS-FINAL", scaled->data,
++                              scaled->width, scaled->height,
++                              FALSE);
++
++          fp_dbg ("ELAN PRESS: submitting %ux%u quality=%"
++                  G_GUINT64_FORMAT,
++                  scaled->width, scaled->height,
++                  self->press_best_quality);
++
++          fpi_image_device_image_captured (
++            FP_IMAGE_DEVICE (self),
++            g_steal_pointer (&scaled));
++
++          goto waitup;
++        }
++    }
++  else if (guess == ELANSPI_GUESS_EMPTY)
++    {
++      self->fp_empty_counter++;
++
++      if (self->fp_empty_counter >= 2)
++        {
++          fp_dbg ("ELAN PRESS: finger removed too early");
++
++          fpi_image_device_retry_scan (
++            FP_IMAGE_DEVICE (self),
++            FP_DEVICE_RETRY_GENERAL);
++
++          goto waitup;
++        }
++    }
++
++  if (self->press_attempts >= 40)
++    {
++      fp_dbg ("ELAN PRESS: capture attempts exhausted");
++
++      fpi_image_device_retry_scan (
++        FP_IMAGE_DEVICE (self),
++        FP_DEVICE_RETRY_GENERAL);
++
++      goto waitup;
++    }
++
++  fpi_ssm_jump_to_state (ssm, ELANSPI_FPCAPT_FP_CAPTURE);
++  return;
++
++waitup:
++  self->finger_wait_debounce = 0;
++  fpi_ssm_jump_to_state (ssm, ELANSPI_FPCAPT_WAITUP_CAPTURE);
++}
++
+ static void
+ elanspi_fp_frame_handler (FpiSsm *ssm, FpiDeviceElanSpi *self)
+ {
+@@ -1415,6 +1920,17 @@ elanspi_fp_frame_handler (FpiSsm *ssm, FpiDeviceElanSpi *self)
+       break;
+ 
+     case ELANSPI_GUESS_FINGERPRINT:
++      if (self->sensor_id == 6)
++        {
++          if (self->fp_empty_counter)
++            {
++              fp_dbg ("ELAN debounce: contact recovered, preserving %u frames",
++                      g_slist_length (self->fp_frame_list));
++              self->fp_empty_counter = 0;
++            }
++        }
++      else
++        {
+       if (self->fp_empty_counter && self->fp_frame_list)
+         {
+           if (self->fp_empty_counter < 1)
+@@ -1429,6 +1945,7 @@ elanspi_fp_frame_handler (FpiSsm *ssm, FpiDeviceElanSpi *self)
+               self->fp_empty_counter = 0;
+             }
+         }
++        }
+ 
+       if (g_slist_length (self->fp_frame_list) > ELANSPI_MAX_FRAMES_SWIPE)
+         {
+@@ -1439,9 +1956,15 @@ elanspi_fp_frame_handler (FpiSsm *ssm, FpiDeviceElanSpi *self)
+ 
+       /* append image */
+       this_frame = g_malloc0 (self->sensor_height * self->sensor_width + sizeof (struct fpi_frame));
++      elanspi_debug_dump ("RAW", self->last_image,
++                          self->sensor_width, self->sensor_height, TRUE);
++
+       elanspi_correct_with_bg (self, self->last_image);
+       elanspi_process_frame (self, self->last_image, this_frame->data);
+ 
++      elanspi_debug_dump ("FRAME", this_frame->data,
++                          self->frame_width, self->frame_height, FALSE);
++
+       if (self->fp_frame_list)
+         {
+           gint difference = elanspi_get_frame_diff_stddev_sq (self, self->last_image, self->prev_frame_image);
+@@ -1481,6 +2004,9 @@ elanspi_fp_capture_ssm_handler (FpiSsm *ssm, FpDevice *dev)
+   switch (fpi_ssm_get_cur_state (ssm))
+     {
+     case ELANSPI_FPCAPT_INIT:
++      self->press_count = 0;
++      self->press_attempts = 0;
++      self->press_best_quality = 0;
+       self->finger_wait_debounce = 0;
+ 
+       fpi_ssm_next_state (ssm);
+@@ -1494,12 +2020,8 @@ elanspi_fp_capture_ssm_handler (FpiSsm *ssm, FpDevice *dev)
+         {
+           fp_dbg ("<capture> got deactivate; exiting");
+ 
+-          self->deactivating = FALSE;
+           fpi_ssm_mark_completed (ssm);
+ 
+-          /* mark deactivate done */
+-          fpi_image_device_deactivate_complete (FP_IMAGE_DEVICE (dev), NULL);
+-
+           return;
+         }
+       /* if sensor is hv */
+@@ -1532,7 +2054,10 @@ elanspi_fp_capture_ssm_handler (FpiSsm *ssm, FpDevice *dev)
+       return;
+ 
+     case ELANSPI_FPCAPT_FP_PROCESS:
+-      elanspi_fp_frame_handler (ssm, self);
++      if (elanspi_press_enabled (self))
++        elanspi_press_handler (ssm, self);
++      else
++        elanspi_fp_frame_handler (ssm, self);
+       return;
+ 
+     case ELANSPI_FPCAPT_WAITUP_PROCESS:
+@@ -1545,10 +2070,7 @@ elanspi_fp_capture_ssm_handler (FpiSsm *ssm, FpDevice *dev)
+ 
+       /* Immediately set capturing to FALSE so that when report_finger_status tries to re-start
+        * capturing in enroll we don't hit the assert since the old SSM is about to stop. */
+-      self->capturing = FALSE;
+-      fpi_image_device_report_finger_status (FP_IMAGE_DEVICE (self), FALSE);
+-
+-      /* finish */
++      /* Finish the current capture before reporting finger removal. */
+       fpi_ssm_mark_completed (ssm);
+       return;
+     }
+@@ -1581,6 +2103,9 @@ elanspi_close (FpImageDevice *dev)
+ {
+   FpiDeviceElanSpi *self = FPI_DEVICE_ELANSPI (dev);
+ 
++  fp_dbg ("ELAN lifecycle: close fd=%d capturing=%d deactivating=%d",
++          self->spi_fd, self->capturing, self->deactivating);
++
+   if (self->spi_fd >= 0)
+     {
+       close (self->spi_fd);
+@@ -1632,17 +2157,27 @@ elanspi_fp_capture_finish (FpiSsm *ssm, FpDevice *dev, GError *error)
+ 
+   if (self->deactivating)
+     {
+-      /* finish deactivate */
+-      if (error)
+-        g_error_free (error);
++      /* Ignore expected cancellation, preserve hardware errors. */
++      if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
++        g_clear_error (&error);
++
+       self->deactivating = FALSE;
+-      fpi_image_device_deactivate_complete (idev, NULL);
++
++      fp_dbg ("ELAN lifecycle: deactivation completed, error=%s",
++              error ? error->message : "none");
++
++      fpi_image_device_deactivate_complete (idev, error);
+       return;
+     }
+ 
+-  /* if there was an error, report it */
+   if (error)
+-    fpi_image_device_session_error (idev, error);
++    {
++      fpi_image_device_session_error (idev, error);
++      return;
++    }
++
++  fp_dbg ("ELAN lifecycle: capture finished, reporting finger off");
++  fpi_image_device_report_finger_status (idev, FALSE);
+ }
+ 
+ static void
+@@ -1686,6 +2221,8 @@ fpi_device_elanspi_finalize (GObject *this)
+   g_clear_pointer (&self->prev_frame_image, g_free);
+   g_slist_free_full (g_steal_pointer (&self->fp_frame_list), g_free);
+ 
++  g_clear_pointer (&self->sift_raw, g_free);
++
+   G_OBJECT_CLASS (fpi_device_elanspi_parent_class)->finalize (this);
+ }
+ 
+@@ -1699,7 +2236,9 @@ fpi_device_elanspi_class_init (FpiDeviceElanSpiClass *klass)
+   dev_class->full_name = "ElanTech Embedded Fingerprint Sensor";
+   dev_class->type = FP_DEVICE_TYPE_UDEV;
+   dev_class->id_table = elanspi_id_table;
+-  dev_class->scan_type = FP_SCAN_TYPE_SWIPE;
++  dev_class->scan_type =
++    g_strcmp0 (g_getenv ("ELANSPI_PRESS_MODE"), "1") == 0
++    ? FP_SCAN_TYPE_PRESS : FP_SCAN_TYPE_SWIPE;
+   dev_class->nr_enroll_stages = 7;       /* these sensors are very hit or miss, may as well record a few extras */
+ 
+   img_class->bz3_threshold = 24;
+diff --git a/libfprint/fp-image-device.c b/libfprint/fp-image-device.c
+index ac88ffd9..69977cf0 100644
+--- a/libfprint/fp-image-device.c
++++ b/libfprint/fp-image-device.c
+@@ -107,6 +107,42 @@ fp_image_device_start_capture_action (FpDevice *device)
+    * for a finger to be on the device.
+    */
+   action = fpi_device_get_current_action (device);
++
++  if (action == FPI_DEVICE_ACTION_IDENTIFY &&
++      g_strcmp0 (fp_device_get_driver (device), "elanspi") == 0 &&
++      g_strcmp0 (g_getenv ("ELANSPI_SIFT_MATCH"), "1") == 0 &&
++      g_strcmp0 (g_getenv ("ELANSPI_SIFT_IDENTIFY"), "1") == 0)
++    {
++      GPtrArray *templates = NULL;
++      gboolean has_raw = FALSE;
++      gboolean has_other = FALSE;
++
++      fpi_device_get_identify_data (device, &templates);
++
++      for (guint i = 0; templates && i < templates->len; i++)
++        {
++          FpPrint *stored = g_ptr_array_index (templates, i);
++
++          if (fpi_print_get_type (stored) == FPI_PRINT_RAW)
++            has_raw = TRUE;
++          else
++            has_other = TRUE;
++        }
++
++      if (has_raw && has_other)
++        {
++          g_warning ("ELAN SIFT: mixed gallery rejected before capture");
++
++          fpi_device_action_error (
++            device,
++            fpi_device_error_new_msg (
++              FP_DEVICE_ERROR_DATA_INVALID,
++              "Mixed NBIS/SIFT gallery: migration required"));
++
++          return;
++        }
++    }
++
+   if (action == FPI_DEVICE_ACTION_CAPTURE)
+     {
+       gboolean wait_for_finger;
+@@ -125,8 +161,24 @@ fp_image_device_start_capture_action (FpDevice *device)
+ 
+       fpi_device_get_enroll_data (device, &enroll_print);
+       g_object_get (enroll_print, "fpi-type", &print_type, NULL);
+-      if (print_type != FPI_PRINT_NBIS)
+-        fpi_print_set_type (enroll_print, FPI_PRINT_NBIS);
++      gboolean sift_enroll =
++        g_strcmp0 (fp_device_get_driver (device), "elanspi") == 0 &&
++        g_strcmp0 (g_getenv ("ELANSPI_PRESS_MODE"), "1") == 0 &&
++        g_strcmp0 (g_getenv ("ELANSPI_SIFT_MODE"), "1") == 0 &&
++        g_strcmp0 (g_getenv ("ELANSPI_SIFT_ENROLL"), "1") == 0;
++
++      FpiPrintType wanted_type =
++        sift_enroll ? FPI_PRINT_RAW : FPI_PRINT_NBIS;
++
++      if (print_type == FPI_PRINT_UNDEFINED)
++        fpi_print_set_type (enroll_print, wanted_type);
++      else if (print_type != wanted_type)
++        {
++          fpi_device_action_error (
++            device,
++            fpi_device_error_new (FP_DEVICE_ERROR_DATA_INVALID));
++          return;
++        }
+     }
+ 
+   priv->enroll_stage = 0;
+diff --git a/libfprint/fpi-assembling.c b/libfprint/fpi-assembling.c
+index 9364685f..4550cb29 100644
+--- a/libfprint/fpi-assembling.c
++++ b/libfprint/fpi-assembling.c
+@@ -86,8 +86,9 @@ calc_error (struct fpi_frame_asmbl_ctx *ctx,
+   while (i < height);
+ 
+   /* Normalize error */
+-  err *= (ctx->frame_height * ctx->frame_width);
+-  err /= (height * width);
++  err = (unsigned int) (
++    ((guint64) err * ctx->frame_height * ctx->frame_width) /
++    ((guint64) height * width));
+ 
+   return err;
+ }
+@@ -113,7 +114,14 @@ find_overlap (struct fpi_frame_asmbl_ctx *ctx,
+    * in both directions. For vertical direction diff is
+    * rarely less than 2, so start with it.
+    */
+-  for (dy = 2; dy < ctx->frame_height; dy++)
++  unsigned int max_dy = ctx->frame_height - 1;
++
++  if (ctx->frame_width == 96 &&
++      ctx->frame_height == 43 &&
++      g_strcmp0 (g_getenv ("ELANSPI_OVERLAP_FIX"), "1") == 0)
++    max_dy = ctx->frame_height / 2;
++
++  for (dy = 2; dy <= max_dy; dy++)
+     {
+       for (dx = -8; dx < 8; dx++)
+         {
+@@ -306,6 +314,9 @@ fpi_assemble_frames (struct fpi_frame_asmbl_ctx *ctx,
+       y += fpi_frame->delta_y;
+       x += fpi_frame->delta_x;
+ 
++      fp_dbg ("ELAN assembly: dx=%d dy=%d x=%d y=%d",
++              fpi_frame->delta_x, fpi_frame->delta_y, x, y);
++
+       aes_blit_stripe (ctx, img, fpi_frame, x, y);
+     }
+ 
+diff --git a/libfprint/fpi-image-device.c b/libfprint/fpi-image-device.c
+index 87bdc600..01578fef 100644
+--- a/libfprint/fpi-image-device.c
++++ b/libfprint/fpi-image-device.c
+@@ -1,3 +1,6 @@
++#include <dlfcn.h>
++#include <string.h>
++#include <time.h>
+ /*
+  * FpImageDevice - An image based fingerprint reader device - Private APIs
+  * Copyright (C) 2019 Benjamin Berg <bberg@redhat.com>
+@@ -238,6 +241,216 @@ fp_image_device_maybe_complete_action (FpImageDevice *self, GError *error)
+     }
+ }
+ 
++static gboolean
++elan_sift_append_template (FpPrint *print, GBytes *bytes);
++
++
++static FpPrint *
++elan_sift_shadow_match (FpDevice *device, FpImage *image, GError **error)
++{
++  typedef struct ElanSiftTemplate ElanSiftTemplate;
++
++  static void *handle = NULL;
++
++  ElanSiftTemplate *(*deserialize) (const guint8 *, size_t);
++  int (*compare) (const ElanSiftTemplate *,
++                  const ElanSiftTemplate *);
++  void (*release) (ElanSiftTemplate *);
++
++  if (g_strcmp0 (g_getenv ("ELANSPI_SIFT_MATCH"), "1") != 0 ||
++      g_strcmp0 (fp_device_get_driver (device), "elanspi") != 0 ||
++      fpi_device_get_current_action (device) !=
++        FPI_DEVICE_ACTION_IDENTIFY)
++    return NULL;
++
++  GBytes *bytes = g_object_get_data (
++    G_OBJECT (image), "elan-sift-template-v1");
++
++  if (!bytes)
++    {
++      g_set_error_literal (error, FP_DEVICE_ERROR,
++                           FP_DEVICE_ERROR_GENERAL,
++                           "ELAN SIFT: missing probe template");
++      return NULL;
++    }
++
++  if (!handle)
++    handle = dlopen (
++      "/opt/elan7001-experimental/libelan-sift.so",
++      RTLD_NOW | RTLD_LOCAL);
++
++  if (!handle)
++    {
++      g_set_error_literal (error, FP_DEVICE_ERROR,
++                           FP_DEVICE_ERROR_GENERAL,
++                           "ELAN SIFT: library loading failed");
++      return NULL;
++    }
++
++  deserialize = dlsym (handle, "elan_sift_deserialize");
++  compare = dlsym (handle, "elan_sift_compare");
++  release = dlsym (handle, "elan_sift_free");
++
++  if (!deserialize || !compare || !release)
++    {
++      g_set_error_literal (error, FP_DEVICE_ERROR,
++                           FP_DEVICE_ERROR_GENERAL,
++                           "ELAN SIFT: invalid library API");
++      return NULL;
++    }
++
++  gsize size = 0;
++  const guint8 *data = g_bytes_get_data (bytes, &size);
++
++  if (size < 556 || size > 1105936)
++    {
++      g_set_error_literal (error, FP_DEVICE_ERROR,
++                           FP_DEVICE_ERROR_DATA_INVALID,
++                           "ELAN SIFT: invalid probe size");
++      return NULL;
++    }
++
++  ElanSiftTemplate *probe = deserialize (data, size);
++
++  if (!probe)
++    {
++      g_set_error_literal (error, FP_DEVICE_ERROR,
++                           FP_DEVICE_ERROR_DATA_INVALID,
++                           "ELAN SIFT: invalid probe template");
++      return NULL;
++    }
++
++  GPtrArray *templates = NULL;
++
++  fpi_device_get_identify_data (device, &templates);
++
++  FpPrint *best_print = NULL;
++  gint best = -1;
++  gint second = -1;
++  guint valid = 0;
++
++  if (!templates || templates->len == 0)
++    goto invalid_gallery;
++
++  gint64 started = g_get_monotonic_time ();
++
++  for (guint i = 0; templates && i < templates->len; i++)
++    {
++      FpPrint *stored = g_ptr_array_index (templates, i);
++
++      if (fpi_print_get_type (stored) != FPI_PRINT_RAW)
++        goto invalid_gallery;
++
++      g_autoptr(GVariant) payload = NULL;
++      g_autoptr(GVariant) gallery = NULL;
++
++      g_object_get (stored, "fpi-data", &payload, NULL);
++
++      if (!payload ||
++          !g_variant_is_of_type (
++            payload, G_VARIANT_TYPE ("(saay)")) ||
++          !g_variant_is_normal_form (payload))
++        goto invalid_gallery;
++
++      const gchar *tag;
++
++      g_variant_get (payload, "(&s@aay)", &tag, &gallery);
++
++      if (g_strcmp0 (tag, "ELAN-SIFT-V1") != 0)
++        goto invalid_gallery;
++
++      gsize count = g_variant_n_children (gallery);
++
++      if (count == 0 || count > 7)
++        goto invalid_gallery;
++
++      gint finger_best = -1;
++      gboolean malformed = FALSE;
++
++      for (gsize j = 0; j < count; j++)
++        {
++          g_autoptr(GVariant) item =
++            g_variant_get_child_value (gallery, j);
++
++          gsize length = 0;
++
++          const guint8 *raw = g_variant_get_fixed_array (
++            item, &length, 1);
++
++          if (!raw || length < 556 || length > 1105936)
++            {
++              malformed = TRUE;
++              break;
++            }
++
++          ElanSiftTemplate *reference =
++            deserialize (raw, length);
++
++          if (!reference)
++            {
++              malformed = TRUE;
++              break;
++            }
++
++          gint score = compare (reference, probe);
++
++          release (reference);
++
++          if (score < 0)
++            {
++              malformed = TRUE;
++              break;
++            }
++
++          fp_info ("ELAN SIFT MATCH: gallery=%u template=%zu score=%d",
++                   i, j, score);
++
++          finger_best = MAX (finger_best, score);
++        }
++
++      if (malformed)
++        goto invalid_gallery;
++
++      valid++;
++
++      if (finger_best > best)
++        {
++          second = best;
++          best = finger_best;
++          best_print = stored;
++        }
++      else if (finger_best > second)
++        {
++          second = finger_best;
++        }
++    }
++
++  release (probe);
++
++  fp_info ("ELAN SIFT MATCH RESULT: galleries=%u best=%d second=%d candidate=%s time=%.2fms",
++           valid, best, second,
++           valid && best >= 5 && best > second ?
++             "MATCH" : "NO-MATCH",
++           (g_get_monotonic_time () - started) / 1000.0);
++
++  if (valid && best >= 5 && best > second)
++    return best_print;
++
++  return NULL;
++
++invalid_gallery:
++  release (probe);
++
++  fp_warn ("ELAN SIFT ERROR: invalid or unreadable gallery");
++
++  g_set_error_literal (error, FP_DEVICE_ERROR,
++                       FP_DEVICE_ERROR_DATA_INVALID,
++                       "ELAN SIFT: invalid or unreadable gallery");
++
++  return NULL;
++}
++
++
+ static void
+ fpi_image_device_minutiae_detected (GObject *source_object, GAsyncResult *res, gpointer user_data)
+ {
+@@ -253,6 +466,203 @@ fpi_image_device_minutiae_detected (GObject *source_object, GAsyncResult *res, g
+   priv = fp_image_device_get_instance_private (FP_IMAGE_DEVICE (device));
+   priv->minutiae_scan_active = FALSE;
+ 
++  if (fpi_device_get_current_action (device) ==
++        FPI_DEVICE_ACTION_IDENTIFY &&
++      g_strcmp0 (fp_device_get_driver (device), "elanspi") == 0 &&
++      g_strcmp0 (g_getenv ("ELANSPI_SIFT_MATCH"), "1") == 0 &&
++      g_strcmp0 (g_getenv ("ELANSPI_SIFT_IDENTIFY"), "1") == 0)
++    {
++      GPtrArray *templates = NULL;
++
++      fpi_device_get_identify_data (device, &templates);
++
++      gboolean has_raw = FALSE;
++      gboolean has_other = FALSE;
++
++      for (guint i = 0; templates && i < templates->len; i++)
++        {
++          FpPrint *stored = g_ptr_array_index (templates, i);
++
++          if (fpi_print_get_type (stored) == FPI_PRINT_RAW)
++            has_raw = TRUE;
++          else
++            has_other = TRUE;
++        }
++
++      if (has_raw && has_other)
++        {
++          fp_image_detect_minutiae_finish (image, res, &error);
++
++          if (!g_error_matches (error, G_IO_ERROR,
++                                G_IO_ERROR_CANCELLED))
++            {
++              g_clear_error (&error);
++
++              error = fpi_device_error_new_msg (
++                FP_DEVICE_ERROR_DATA_INVALID,
++                "Mixed NBIS/SIFT gallery: migration required");
++
++              fp_warn ("ELAN SIFT: mixed gallery rejected");
++            }
++
++          fp_image_device_maybe_complete_action (
++            self, g_steal_pointer (&error));
++          fpi_image_device_deactivate (self, TRUE);
++          return;
++        }
++
++      if (has_raw && !has_other)
++        {
++          if (G_IS_TASK (res) &&
++              g_task_get_source_tag (G_TASK (res)) ==
++                fpi_image_device_minutiae_detected)
++            g_task_propagate_boolean (G_TASK (res), &error);
++          else
++            fp_image_detect_minutiae_finish (image, res, &error);
++
++          if (g_error_matches (error,
++                               G_IO_ERROR,
++                               G_IO_ERROR_CANCELLED))
++            {
++              fp_image_device_maybe_complete_action (
++                self, g_steal_pointer (&error));
++              fpi_image_device_deactivate (self, TRUE);
++              return;
++            }
++
++          g_clear_error (&error);
++
++          if (g_cancellable_set_error_if_cancelled (
++                fpi_device_get_cancellable (device), &error))
++            {
++              fp_image_device_maybe_complete_action (
++                self, g_steal_pointer (&error));
++              fpi_image_device_deactivate (self, TRUE);
++              return;
++            }
++
++          FpPrint *match = elan_sift_shadow_match (device, image, &error);
++
++          if (error)
++            {
++              fp_warn ("ELAN SIFT IDENTIFY ERROR: %s",
++                       error->message);
++
++              fp_image_device_maybe_complete_action (
++                self, g_steal_pointer (&error));
++
++              fpi_image_device_deactivate (self, TRUE);
++              return;
++            }
++
++          if (g_cancellable_set_error_if_cancelled (
++                fpi_device_get_cancellable (device), &error))
++            {
++              fp_image_device_maybe_complete_action (
++                self, g_steal_pointer (&error));
++              fpi_image_device_deactivate (self, TRUE);
++              return;
++            }
++
++          fp_info ("ELAN SIFT IDENTIFY: %s",
++                   match ? "MATCH" : "NO-MATCH");
++
++          fpi_device_identify_report (
++            device, match, NULL, NULL);
++
++          fp_dbg ("ELAN lifecycle: SIFT identify finished, deactivating");
++
++          fp_image_device_maybe_complete_action (self, NULL);
++          fpi_image_device_deactivate (self, TRUE);
++
++          return;
++        }
++    }
++
++
++  if (fpi_device_get_current_action (device) ==
++      FPI_DEVICE_ACTION_ENROLL &&
++      g_strcmp0 (fp_device_get_driver (device), "elanspi") == 0 &&
++      g_strcmp0 (g_getenv ("ELANSPI_PRESS_MODE"), "1") == 0 &&
++      g_strcmp0 (g_getenv ("ELANSPI_SIFT_MODE"), "1") == 0 &&
++      g_strcmp0 (g_getenv ("ELANSPI_SIFT_ENROLL"), "1") == 0)
++    {
++      FpPrint *enroll_print = NULL;
++
++      if (G_IS_TASK (res) &&
++              g_task_get_source_tag (G_TASK (res)) ==
++                fpi_image_device_minutiae_detected)
++            g_task_propagate_boolean (G_TASK (res), &error);
++          else
++            fp_image_detect_minutiae_finish (image, res, &error);
++
++      if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
++        {
++          fp_image_device_maybe_complete_action (
++            self, g_steal_pointer (&error));
++          fpi_image_device_deactivate (self, TRUE);
++          return;
++        }
++
++      g_clear_error (&error);
++
++      if (g_cancellable_set_error_if_cancelled (
++            fpi_device_get_cancellable (device), &error))
++        {
++          fp_image_device_maybe_complete_action (
++            self, g_steal_pointer (&error));
++          fpi_image_device_deactivate (self, TRUE);
++          return;
++        }
++
++      fpi_device_get_enroll_data (device, &enroll_print);
++
++      GBytes *bytes = g_object_get_data (
++        G_OBJECT (image), "elan-sift-template-v1");
++
++      if (fpi_print_get_type (enroll_print) != FPI_PRINT_RAW)
++        {
++          fp_image_device_maybe_complete_action (
++            self,
++            fpi_device_error_new (FP_DEVICE_ERROR_DATA_INVALID));
++          fpi_image_device_deactivate (self, TRUE);
++          return;
++        }
++
++      if (elan_sift_append_template (enroll_print, bytes))
++        {
++          priv->enroll_stage++;
++
++          fp_info ("ELAN SIFT REGISTRATION: stage=%d/%d",
++                   priv->enroll_stage,
++                   fp_device_get_nr_enroll_stages (device));
++
++          fpi_device_enroll_progress (
++            device, priv->enroll_stage, NULL, NULL);
++        }
++      else
++        {
++          fpi_device_enroll_progress (
++            device, priv->enroll_stage, NULL,
++            fpi_device_retry_new (FP_DEVICE_RETRY_GENERAL));
++        }
++
++      if (priv->enroll_stage ==
++          fp_device_get_nr_enroll_stages (device))
++        {
++          fp_info ("ELAN SIFT REGISTRATION: COMPLETE");
++
++          fp_image_device_maybe_complete_action (self, NULL);
++          fpi_image_device_deactivate (self, FALSE);
++        }
++      else
++        {
++          fp_image_device_enroll_maybe_await_finger_on (self);
++        }
++
++      return;
++    }
++
+   if (!fp_image_detect_minutiae_finish (image, res, &error))
+     {
+       /* Cancel operation . */
+@@ -465,6 +875,292 @@ fpi_image_device_report_finger_status (FpImageDevice *self,
+  * including e.g. an enroll operation which captures multiple images during
+  * one session.
+  */
++
++static gboolean
++elan_sift_append_template (FpPrint *print,
++                           GBytes *bytes)
++{
++  gsize size = 0;
++  const guint8 *data;
++
++  g_autoptr(GVariant) previous = NULL;
++  g_autoptr(GVariant) gallery = NULL;
++
++  GVariantBuilder builder;
++
++  if (!bytes)
++    return FALSE;
++
++  data = g_bytes_get_data (bytes, &size);
++
++  if (size < 556 || size > 1105936)
++    return FALSE;
++
++  if (memcmp (data, "ELAN", 4) != 0)
++    return FALSE;
++
++  guint32 version, count, columns;
++
++  memcpy (&version, data + 4, 4);
++  memcpy (&count, data + 8, 4);
++  memcpy (&columns, data + 12, 4);
++
++  version = GUINT32_FROM_LE (version);
++  count = GUINT32_FROM_LE (count);
++  columns = GUINT32_FROM_LE (columns);
++
++  if (version != 1 ||
++      count == 0 || count > 2048 ||
++      columns != 128 ||
++      size != 16 + (gsize) count * 540)
++    return FALSE;
++
++  FpiPrintType type = fpi_print_get_type (print);
++
++  if (type != FPI_PRINT_UNDEFINED &&
++      type != FPI_PRINT_RAW)
++    return FALSE;
++
++  g_object_get (print, "fpi-data", &previous, NULL);
++
++  if (previous)
++    {
++      if (!g_variant_is_of_type (
++            previous, G_VARIANT_TYPE ("(saay)")))
++        return FALSE;
++
++      const gchar *tag;
++
++      g_variant_get (previous, "(&s@aay)",
++                     &tag, &gallery);
++
++      if (g_strcmp0 (tag, "ELAN-SIFT-V1") != 0)
++        return FALSE;
++
++      if (g_variant_n_children (gallery) >= 7)
++        return FALSE;
++    }
++
++
++  /* Experimental enrollment consistency check. */
++  if (gallery && g_variant_n_children (gallery) > 0)
++    {
++      typedef struct ElanSiftTemplate ElanSiftTemplate;
++
++      static void *handle = NULL;
++
++      ElanSiftTemplate *(*deserialize) (const guint8 *, size_t);
++      int (*compare) (const ElanSiftTemplate *,
++                      const ElanSiftTemplate *);
++      void (*release) (ElanSiftTemplate *);
++
++      if (!handle)
++        handle = dlopen (
++          "/opt/elan7001-experimental/libelan-sift.so",
++          RTLD_NOW | RTLD_LOCAL);
++
++      if (!handle)
++        return FALSE;
++
++      deserialize = dlsym (handle, "elan_sift_deserialize");
++      compare = dlsym (handle, "elan_sift_compare");
++      release = dlsym (handle, "elan_sift_free");
++
++      if (!deserialize || !compare || !release)
++        return FALSE;
++
++      ElanSiftTemplate *probe = deserialize (data, size);
++
++      if (!probe)
++        return FALSE;
++
++      g_autoptr(GVariant) first =
++        g_variant_get_child_value (gallery, 0);
++
++      gsize first_size = 0;
++
++      const guint8 *first_data =
++        g_variant_get_fixed_array (first, &first_size, 1);
++
++      if (!first_data ||
++          first_size < 556 ||
++          first_size > 1105936)
++        {
++          release (probe);
++          return FALSE;
++        }
++
++      ElanSiftTemplate *reference =
++        deserialize (first_data, first_size);
++
++      if (!reference)
++        {
++          release (probe);
++          return FALSE;
++        }
++
++      gint score = compare (reference, probe);
++
++      release (reference);
++      release (probe);
++
++      fp_info ("ELAN SIFT CONSISTENCY: score=%d threshold=8 result=%s",
++               score, score >= 8 ? "ACCEPT" : "REJECT");
++
++      if (score < 8)
++        return FALSE;
++    }
++
++  g_variant_builder_init (
++    &builder, G_VARIANT_TYPE ("aay"));
++
++  if (gallery)
++    {
++      for (gsize i = 0;
++           i < g_variant_n_children (gallery); i++)
++        {
++          g_autoptr(GVariant) item =
++            g_variant_get_child_value (gallery, i);
++
++          g_variant_builder_add_value (&builder, item);
++        }
++    }
++
++  g_variant_builder_add_value (
++    &builder,
++    g_variant_new_fixed_array (
++      G_VARIANT_TYPE_BYTE, data, size, 1));
++
++  g_autoptr(GVariant) payload = g_variant_ref_sink (
++    g_variant_new ("(s@aay)",
++                   "ELAN-SIFT-V1",
++                   g_variant_builder_end (&builder)));
++
++  if (type == FPI_PRINT_UNDEFINED)
++    fpi_print_set_type (print, FPI_PRINT_RAW);
++
++  g_object_set (print, "fpi-data", payload, NULL);
++
++  fp_info ("ELAN SIFT ENROLL: templates=%zu points=%u",
++           gallery ? g_variant_n_children (gallery) + 1 : 1,
++           count);
++
++  return TRUE;
++}
++
++static void
++elan_sift_test_transport (FpImageDevice *self,
++                          FpImage *image)
++{
++  GBytes *bytes = g_object_get_data (
++    G_OBJECT (image), "elan-sift-template-v1");
++
++  if (!bytes)
++    return;
++
++  if (g_strcmp0 (fp_device_get_driver (FP_DEVICE (self)),
++                 "elanspi") != 0)
++    return;
++
++  gsize size = 0;
++  size = g_bytes_get_size (bytes);
++
++  if (size <= 16 || size > 1105936)
++    return;
++
++
++  g_autoptr(FpPrint) print =
++    fp_print_new (FP_DEVICE (self));
++
++  g_object_ref_sink (print);
++
++  for (guint i = 0; i < 7; i++)
++    {
++      if (!elan_sift_append_template (print, bytes))
++        {
++          fp_warn ("ELAN SIFT ENROLL TEST: append failed");
++          return;
++        }
++    }
++
++  if (elan_sift_append_template (print, bytes))
++    {
++      fp_warn ("ELAN SIFT ENROLL TEST: limit failed");
++      return;
++    }
++
++  fp_info ("ELAN SIFT ENROLL TEST: 7/7 limit=PASS");
++
++  g_autoptr(GDate) date = g_date_new ();
++
++  g_date_set_time_t (date, time (NULL));
++
++  g_object_set (print, "enroll-date", date, NULL);
++
++  g_autofree guchar *serialized = NULL;
++  g_autoptr(GError) error = NULL;
++  gsize length = 0;
++
++  if (!fp_print_serialize (print, &serialized,
++                           &length, &error))
++    {
++      fp_warn ("ELAN SIFT TRANSPORT: serialize failed");
++      return;
++    }
++
++  g_autoptr(FpPrint) restored =
++    fp_print_deserialize (serialized, length, &error);
++
++  if (!restored || !fp_print_equal (print, restored))
++    {
++      fp_warn ("ELAN SIFT TRANSPORT: roundtrip failed");
++      return;
++    }
++
++  fp_info ("ELAN SIFT TRANSPORT: PASS template=%zu FP3=%zu",
++           size, length);
++}
++
++
++static gboolean
++elan_sift_use_native_pipeline (FpDevice *device)
++{
++  if (g_strcmp0 (fp_device_get_driver (device), "elanspi") != 0 ||
++      g_strcmp0 (g_getenv ("ELANSPI_PRESS_MODE"), "1") != 0 ||
++      g_strcmp0 (g_getenv ("ELANSPI_SIFT_MODE"), "1") != 0)
++    return FALSE;
++
++  FpiDeviceAction action =
++    fpi_device_get_current_action (device);
++
++  if (action == FPI_DEVICE_ACTION_ENROLL)
++    return g_strcmp0 (
++      g_getenv ("ELANSPI_SIFT_ENROLL"), "1") == 0;
++
++  if (action != FPI_DEVICE_ACTION_IDENTIFY ||
++      g_strcmp0 (g_getenv ("ELANSPI_SIFT_MATCH"), "1") != 0 ||
++      g_strcmp0 (g_getenv ("ELANSPI_SIFT_IDENTIFY"), "1") != 0)
++    return FALSE;
++
++  GPtrArray *templates = NULL;
++
++  fpi_device_get_identify_data (device, &templates);
++
++  if (!templates || templates->len == 0)
++    return FALSE;
++
++  for (guint i = 0; i < templates->len; i++)
++    {
++      FpPrint *stored = g_ptr_array_index (templates, i);
++
++      if (fpi_print_get_type (stored) != FPI_PRINT_RAW)
++        return FALSE;
++    }
++
++  return TRUE;
++}
++
++
+ void
+ fpi_image_device_image_captured (FpImageDevice *self, FpImage *image)
+ {
+@@ -481,14 +1177,41 @@ fpi_image_device_image_captured (FpImageDevice *self, FpImage *image)
+ 
+   g_debug ("Image device captured an image");
+ 
++  if (g_strcmp0 (g_getenv ("ELANSPI_SIFT_IDENTIFY"), "1") != 0)
++    elan_sift_shadow_match (FP_DEVICE (self), image, NULL);
++
++  if (g_strcmp0 (g_getenv ("ELANSPI_SIFT_STORAGE_TEST"), "1") == 0)
++    elan_sift_test_transport (self, image);
++
+   priv->minutiae_scan_active = TRUE;
+ 
+   /* XXX: We also detect minutiae in capture mode, we solely do this
+    *      to normalize the image which will happen as a by-product. */
+-  fp_image_detect_minutiae (image,
+-                            fpi_device_get_cancellable (FP_DEVICE (self)),
+-                            fpi_image_device_minutiae_detected,
+-                            self);
++  if (elan_sift_use_native_pipeline (FP_DEVICE (self)))
++    {
++      GTask *task = g_task_new (
++        image,
++        fpi_device_get_cancellable (FP_DEVICE (self)),
++        fpi_image_device_minutiae_detected,
++        self);
++
++      g_task_set_source_tag (
++        task, fpi_image_device_minutiae_detected);
++
++      fp_info ("ELAN SIFT PIPELINE: native, NBIS bypassed");
++
++      g_task_return_boolean (task, TRUE);
++
++      g_object_unref (task);
++    }
++  else
++    {
++      fp_image_detect_minutiae (
++        image,
++        fpi_device_get_cancellable (FP_DEVICE (self)),
++        fpi_image_device_minutiae_detected,
++        self);
++    }
+ 
+   /* XXX: This is wrong if we add support for raw capture mode. */
+   fp_image_device_change_state (self, FPI_IMAGE_DEVICE_STATE_AWAIT_FINGER_OFF);
+diff --git a/libfprint/fpi-print.c b/libfprint/fpi-print.c
+index 6c5e20db..199d5fec 100644
+--- a/libfprint/fpi-print.c
++++ b/libfprint/fpi-print.c
+@@ -253,6 +253,9 @@ fpi_print_bz3_match (FpPrint *print_template,
+   pstruct = g_ptr_array_index (print->prints, 0);
+   probe_len = bozorth_probe_init (pstruct);
+ 
++  fp_dbg ("NBIS probe: minutiae=%d probe_len=%d",
++          pstruct->nrows, probe_len);
++
+   for (i = 0; i < print_template->prints->len; i++)
+     {
+       struct xyt_struct *gstruct;

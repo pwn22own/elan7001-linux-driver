@@ -1,0 +1,45 @@
+name: Linux Build and Tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  arch-linux:
+    name: Arch Linux x86_64
+    runs-on: ubuntu-latest
+
+    container:
+      image: archlinux:latest
+
+    steps:
+      - name: Install dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            base-devel git meson ninja cmake \
+            opencv glib2 libgusb libgudev pixman \
+            cairo gobject-introspection python \
+            appstream pkgconf
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build from source
+        run: make build
+
+      - name: Run unit tests
+        run: |
+          meson test -C build/libfprint/build-elan --print-errorlogs
+
+      - name: Check runtime dependencies
+        run: |
+          for library in build/libelan-sift.so build/libfprint-2.so.2.0.0; do
+            ldd "$library"
+            if ldd "$library" | grep -q 'not found'; then
+              exit 1
+            fi
+          done

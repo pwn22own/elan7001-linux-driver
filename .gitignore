@@ -1,0 +1,50 @@
+# Build artifacts
+build/
+build-*/
+*.o
+*.so
+*.so.*
+*.a
+*.out
+*.pkg.tar.*
+__pycache__/
+.venv/
+
+# Sensitive biometric data
+*.pgm
+*.png
+*.jpg
+*.jpeg
+*.bmp
+*.raw
+*.bin
+*.elan
+*.dat
+native-gallery/
+captures/
+datasets/
+fingerprints/
+
+# Proprietary drivers
+*.dll
+*.exe
+*.sys
+*.cat
+*.msi
+windows/
+
+# Local files
+*.log
+*.bak
+*.backup
+*.pre-*
+backups/
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.zip
+*.tar.gz
+.idea/
+.vscode/
