@@ -21,7 +21,7 @@ jobs:
         run: |
           pacman -Syu --noconfirm --needed \
             base-devel git meson ninja cmake \
-            opencv glib2 libgusb libgudev pixman \
+            opencv glib2 glib2-devel libgusb libgudev pixman \
             cairo gobject-introspection python \
             appstream pkgconf
 
